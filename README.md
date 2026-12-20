@@ -2,7 +2,7 @@
 
 Infrared thermal radiation simulator that behaves and sounds like a real Geiger-Müller counter, built on an **ESP32-C3 Super Mini** with **ESP-IDF 6.1.1**.
 
-Based on the *Electrónica y Ciencia* post [Un contador radiactivo de mentira](http://electronicayciencia.com).
+Based on the *Electrónica y Ciencia* post [Un contador radiactivo de mentira](https://www.electronicayciencia.com/2019/07/un-contador-radiactivo-de-mentira.html).
 
 ## Repository Structure
 
