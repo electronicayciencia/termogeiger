@@ -5,7 +5,6 @@
 #include "driver/i2c_master.h"
 #include "esp_timer.h"
 #include "esp_random.h"
-#include "esp_rom_sys.h"
 #include "esp_log.h"
 
 // GY-906 consecutive pins (0..3)
@@ -23,9 +22,7 @@
 
 // Geiger timing constants (microseconds)
 #define TICK_PERIOD_US          200     // 5000 dice rolls/sec (300,000 rolls/min)
-#define PIEZO_HALF_CYCLE_US     200     // 200us + 200us = 400us crisp snap (2.5 kHz)
-#define GM_DEAD_TIME_US         200     // GM tube recovery blind time after pulse finishes
-#define LED_FLASH_US            20000   // 20 ms visual pulse stretcher for the LED
+#define LED_FLASH_TICKS         100     // 100 * 200 us = 20 ms visual pulse stretcher
 
 // Sliding window for real-time CPM estimation (10s window)
 #define CPM_WINDOW_SEC          10
@@ -41,25 +38,29 @@ typedef struct {
     float cpm;
 } cal_point_t;
 
-// Calibration lookup table: Body heat = Medium, Scalding (>=60°C) = Critical
+// Calibration lookup table
 static const cal_point_t cpm_lut[] = {
-    {  0.0f,     2.0f },  // Freezing -> minimal background
-    { 20.0f,    30.0f },  // Room reference -> 30 CPM
-    { 26.0f,   120.0f },  // Mild warmth -> ~2 clicks/sec
-    { 34.0f,   800.0f },  // Body heat (palm) -> Medium intensity (~13 clicks/sec)
-    { 42.0f,  2500.0f },  // Pain threshold -> High warning (~42 clicks/sec)
-    { 50.0f,  9000.0f },  // Very hot -> Severe hazard (~150 clicks/sec)
-    { 60.0f, 24000.0f },  // Scalding mug / radiator -> Critical (400 clicks/sec)
+    {  0.0f,      2.0f },  // Freezing -> minimal background
+    { 20.0f,     30.0f },  // Room reference -> normal background (30 CPM)
+    { 30.0f,    150.0f },  // Light warmth -> gentle clicking (~2.5 clicks/sec)
+    { 37.0f,    600.0f },  // Normal body temp -> moderate clicking (~10 clicks/sec)
+    { 44.0f,   2200.0f },  // Close body contact -> brisk clicking (~36 clicks/sec)
+    { 50.0f,   5500.0f },  // Warm/hot water -> fast crackle (~90 clicks/sec)
+    { 60.0f,  25000.0f },  // Hot mug -> intense crackle (~320 clicks/sec)
+    { 68.0f,  75000.0f },  // Very hot -> peak continuous screech (~45k CPM measured)
+    { 75.0f, 165000.0f },  // Near sensor ceiling -> screech begins choking (~26k CPM measured)
+    { 82.0f, 285000.0f },  // Max close-range heat -> GM tube paralysis (~6.5k CPM measured)
 };
+
 
 #define LUT_SIZE (sizeof(cpm_lut) / sizeof(cpm_lut[0]))
 #define CPM_REF  30.0f
 
 static volatile uint32_t current_threshold = 0; // 16-bit threshold (0..65535)
-static volatile int64_t last_pulse_time_us = 0;
+static volatile uint32_t prng_state = 1;        // Fast xorshift32 PRNG state for ISR
+static volatile uint8_t pulse_state = 0;        // 0: ready, 3..2: piezo pulse, 1: paralyzable dead time
+static volatile uint8_t led_ticks = 0;          // Countdown ticks for LED pulse stretcher
 static volatile uint32_t total_pulses = 0;
-
-static esp_timer_handle_t led_off_timer;
 
 static esp_err_t mlx90614_read_temp(i2c_master_dev_handle_t dev_handle, uint8_t reg, float *temp_c) {
     uint8_t data[3] = {0};
@@ -95,40 +96,58 @@ static uint32_t cpm_to_threshold(float cpm) {
     return (uint32_t)(prob * 65535.0f);
 }
 
-static void led_off_callback(void *arg) {
-    gpio_set_level(PIN_ONBOARD_LED, 1); // Active LOW -> OFF
-}
+// High-resolution ISR state machine with paralyzable dead-time and LED counter (every 200 us)
+static void IRAM_ATTR geiger_tick_callback(void *arg) {
+    // 0. Non-blocking LED pulse stretcher countdown
+    if (led_ticks > 0) {
+        if (--led_ticks == 0) {
+            gpio_set_level(PIN_ONBOARD_LED, 1); // Active LOW -> OFF
+        }
+    }
 
-// High-resolution fixed-rate dice roll every 200 us
-static void geiger_tick_callback(void *arg) {
-    int64_t now = esp_timer_get_time();
-
-    // Ignore rolls while piezo is firing (400us) + GM tube dead time (200us)
-    if ((now - last_pulse_time_us) < ((PIEZO_HALF_CYCLE_US * 2) + GM_DEAD_TIME_US)) {
+    // 1. Complete the physical biphasic piezo waveform (400 us total @ 2.5 kHz)
+    if (pulse_state > 1) {
+        if (pulse_state == 3) {
+            gpio_set_level(PIN_PIEZO_A, 0);
+            gpio_set_level(PIN_PIEZO_B, 1);
+        } else { // pulse_state == 2
+            gpio_set_level(PIN_PIEZO_A, 0);
+            gpio_set_level(PIN_PIEZO_B, 0);
+        }
+        pulse_state--;
         return;
     }
 
-    // Roll 16-bit hardware dice and compare against current threshold
-    if ((esp_random() & 0xFFFF) < current_threshold) {
-        last_pulse_time_us = now;
-        total_pulses++;
+    // 2. Fast xorshift32 PRNG roll (16-bit dice)
+    uint32_t x = prng_state;
+    x ^= x << 13;
+    x ^= x >> 17;
+    x ^= x << 5;
+    prng_state = x;
 
-        // Direct biphasic push-pull snap on piezo (200us + 200us = 400us @ 2.5 kHz)
+    bool hit = ((x & 0xFFFF) < current_threshold);
+
+    // 3. Paralyzable GM tube recovery blind time (200 us)
+    if (pulse_state == 1) {
+        if (!hit) {
+            pulse_state = 0; // Tube recovered
+        }
+        // If hit == true, tube re-ionizes silently and stays in dead time (state 1)
+        return;
+    }
+
+    // 4. Ready state (pulse_state == 0): trigger click on hit
+    if (hit) {
+        total_pulses++;
+        pulse_state = 3;
+
+        // First half-cycle of biphasic push-pull snap
         gpio_set_level(PIN_PIEZO_A, 1);
         gpio_set_level(PIN_PIEZO_B, 0);
-        esp_rom_delay_us(PIEZO_HALF_CYCLE_US);
 
-        gpio_set_level(PIN_PIEZO_A, 0);
-        gpio_set_level(PIN_PIEZO_B, 1);
-        esp_rom_delay_us(PIEZO_HALF_CYCLE_US);
-
-        gpio_set_level(PIN_PIEZO_A, 0);
-        gpio_set_level(PIN_PIEZO_B, 0);
-
-        // Stretch LED flash for 20 ms
+        // Stretch LED flash for 20 ms (100 ticks)
         gpio_set_level(PIN_ONBOARD_LED, 0);
-        esp_timer_stop(led_off_timer);
-        esp_timer_start_once(led_off_timer, LED_FLASH_US);
+        led_ticks = LED_FLASH_TICKS;
     }
 }
 
@@ -176,15 +195,12 @@ void app_main(void) {
     i2c_master_dev_handle_t dev_handle;
     ESP_ERROR_CHECK(i2c_master_bus_add_device(bus_handle, &dev_cfg, &dev_handle));
 
-    // 3. Create hardware timers
-    const esp_timer_create_args_t led_timer_args = {
-        .callback = &led_off_callback,
-        .name = "led_off"
-    };
-    ESP_ERROR_CHECK(esp_timer_create(&led_timer_args, &led_off_timer));
+    // 3. Seed fast PRNG and create hardware ISR timer
+    prng_state = esp_random() | 1; // Ensure non-zero seed
 
     const esp_timer_create_args_t tick_timer_args = {
         .callback = &geiger_tick_callback,
+        .dispatch_method = ESP_TIMER_ISR,
         .name = "geiger_tick"
     };
     esp_timer_handle_t tick_timer;
@@ -193,7 +209,7 @@ void app_main(void) {
     current_threshold = cpm_to_threshold(CPM_REF);
     ESP_ERROR_CHECK(esp_timer_start_periodic(tick_timer, TICK_PERIOD_US));
 
-    ESP_LOGI(TAG, "Termogeiger ready (200us dice roll + crisp 2.5kHz push-pull piezo)");
+    ESP_LOGI(TAG, "Termogeiger ready (200us ISR FSM + paralyzable dead-time)");
 
     float temp_obj = 0.0f;
     float target_cpm = CPM_REF;

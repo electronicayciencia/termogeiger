@@ -27,10 +27,10 @@ Designed for direct pin-header connection without external resistors or voltage 
 
 * **Thermal Sampling:** Reads object temperature (register `0x07`) every **100 ms**. Ambient temperature is ignored so readings below 20 °C drop below normal background counts.
 * **Optical 1/r² Falloff:** Uses linear piecewise interpolation because the MLX90614's 90° field of view naturally decreases measured temperature with the square of the distance, mimicking a point radiation source.
-* **Continuous Poisson Simulation:** A hardware `esp_timer` rolls a 16-bit hardware random number (`esp_random()`) every **200 µs** (300,000 rolls/min) and triggers a click if it falls below the current temperature threshold (*aperture*).
-* **GM Tube Dead Time:** Ignores new rolls during the piezo pulse (**400 µs**) plus a **200 µs** tube recovery blind time (600 µs total).
+* **Continuous Poisson Simulation:** A hardware ISR timer (`ESP_TIMER_ISR`) runs a non-blocking state machine every **200 µs** (300,000 rolls/min) using a fast `xorshift32` PRNG (seeded via hardware `esp_random()`) and triggers a click when a 16-bit roll falls below the current temperature threshold (*aperture*).
+* **Paralyzable GM Tube Dead Time:** After the **400 µs** piezo pulse, enters a **200 µs** paralyzable recovery window (600 µs total cycle) where new threshold hits silently re-ionize the tube and extend blindness, causing real count rates to choke under extreme heat.
 * **Biphasic Piezo Snap:** Drives `GPIO 5` and `GPIO 6` in anti-phase (`200 µs + 200 µs = 400 µs` at 2.5 kHz, **6.6 Vpp**, resting `LOW`) for a crisp mechanical click.
-* **LED Pulse Stretcher:** Non-blocking `esp_timer` keeps `GPIO 8` lit for **20 ms** per event so brief clicks remain visible to the human eye.
+* **LED Pulse Stretcher:** Tick-based counter inside the 200 µs ISR keeps `GPIO 8` lit for **20 ms** (100 ticks) per event so brief clicks remain visible to the human eye.
 
 ## Calibration Table (LUT)
 
@@ -40,15 +40,16 @@ Simulates heat as ionizing radiation using linear interpolation between points (
 | :--- | :--- | :--- |
 | **0 °C** | 2 CPM | Cold / shielded environment |
 | **20 °C** | 30 CPM | Normal background radiation |
-| **26 °C** | 120 CPM | Mild warmth |
-| **34 °C** | 800 CPM | Body heat (medium intensity) |
-| **42 °C** | 2,500 CPM | Pain threshold (high warning) |
-| **50 °C** | 9,000 CPM | Very hot (severe hazard) |
-| **60 °C** | 24,000 CPM | Scalding / burn risk (critical) |
+| **30 °C** | 150 CPM | Mild warmth |
+| **37 °C** | 600 CPM | Body heat (moderate clicking) |
+| **44 °C** | 2,200 CPM | Close contact warmth (brisk clicking) |
+| **50 °C** | 5,500 CPM | Warm / hot object (elevated warning) |
+| **60 °C** | 25,000 CPM | Hot surface (high warning) |
+| **68 °C** | 75,000 CPM | Very hot (peak continuous screech) |
+| **75 °C** | 165,000 CPM | Critical heat (tube saturation onset) |
+| **82 °C** | 285,000 CPM | Extreme heat (GM tube paralysis) |
 
 ## Build & Flash
-
-Requires **ESP-IDF 6.1.1**:
 
 ```bash
 cd firmware-esp32
