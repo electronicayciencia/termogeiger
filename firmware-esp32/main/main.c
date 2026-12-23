@@ -23,33 +23,36 @@
 // Geiger timing constants (microseconds)
 #define TICK_PERIOD_US          200     // 5000 dice rolls/sec (300,000 rolls/min)
 #define LED_FLASH_TICKS         100     // 100 * 200 us = 20 ms visual pulse stretcher
+#define BLIND_TICKS             2       // 2 * 200 us = 400 us paralyzable dead time
 
 // Sliding window for real-time CPM estimation (10s window)
 #define CPM_WINDOW_SEC          10
 
 #define I2C_MASTER_FREQ_HZ      100000
 #define MLX90614_ADDR           0x5A
-#define MLX90614_REG_TOBJ1      0x07
+#define MLX90614_REG_TA         0x06    // Ambient temperature register
+#define MLX90614_REG_TOBJ1      0x07    // Object temperature register
 
 static const char *TAG = "termogeiger";
 
 typedef struct {
-    float temp_c;
+    float delta_c;
     float cpm;
 } cal_point_t;
 
-// Calibration lookup table
+// Differential calibration lookup table (Delta T = T_obj - T_amb)
 static const cal_point_t cpm_lut[] = {
-    {  0.0f,      2.0f },  // Freezing -> minimal background
-    { 20.0f,     30.0f },  // Room reference -> normal background (30 CPM)
-    { 30.0f,    150.0f },  // Light warmth -> gentle clicking (~2.5 clicks/sec)
-    { 37.0f,    600.0f },  // Normal body temp -> moderate clicking (~10 clicks/sec)
-    { 44.0f,   2200.0f },  // Close body contact -> brisk clicking (~36 clicks/sec)
-    { 50.0f,   5500.0f },  // Warm/hot water -> fast crackle (~90 clicks/sec)
-    { 60.0f,  25000.0f },  // Hot mug -> intense crackle (~320 clicks/sec)
-    { 68.0f,  75000.0f },  // Very hot -> peak continuous screech (~45k CPM measured)
-    { 75.0f, 165000.0f },  // Near sensor ceiling -> screech begins choking (~26k CPM measured)
-    { 82.0f, 285000.0f },  // Max close-range heat -> GM tube paralysis (~6.5k CPM measured)
+    { -20.0f,      3.0f },  // Freezing / ice -> minimal background (~3 CPM)
+    {  -6.0f,     22.0f },  // Mild negative delta -> slight background drop
+    {   0.0f,     30.0f },  // Ambient equilibrium -> normal background (30 CPM)
+    {   0.5f,    120.0f },  // Slight positive delta -> early sparse clicks (~2/s)
+    {   2.0f,    350.0f },  // Low delta -> light clicking (~6/s)
+    {   5.0f,    900.0f },  // Moderate delta -> steady clicking (~15/s)
+    {  13.0f,   2500.0f },  // Body-contact range -> brisk clicking (~42/s)
+    {  25.0f,  15000.0f },  // Elevated heat -> intense crackle (~250/s)
+    {  45.0f, 110000.0f },  // High heat -> peak continuous screech
+    {  70.0f, 200000.0f },  // Severe heat -> tube choking onset
+    { 155.0f, 300000.0f },  // Extreme heat -> near-total GM tube paralysis
 };
 
 
@@ -58,7 +61,8 @@ static const cal_point_t cpm_lut[] = {
 
 static volatile uint32_t current_threshold = 0; // 16-bit threshold (0..65535)
 static volatile uint32_t prng_state = 1;        // Fast xorshift32 PRNG state for ISR
-static volatile uint8_t pulse_state = 0;        // 0: ready, 3..2: piezo pulse, 1: paralyzable dead time
+static volatile uint8_t wave_step = 0;          // 2: invert polarity, 1: set LOW, 0: idle
+static volatile uint8_t blind_cnt = 0;          // Paralyzable dead-time counter (resets on any hit)
 static volatile uint8_t led_ticks = 0;          // Countdown ticks for LED pulse stretcher
 static volatile uint32_t total_pulses = 0;
 
@@ -74,13 +78,13 @@ static esp_err_t mlx90614_read_temp(i2c_master_dev_handle_t dev_handle, uint8_t 
     return ESP_OK;
 }
 
-static float calculate_cpm_lut(float temp) {
-    if (temp <= cpm_lut[0].temp_c) return cpm_lut[0].cpm;
-    if (temp >= cpm_lut[LUT_SIZE - 1].temp_c) return cpm_lut[LUT_SIZE - 1].cpm;
+static float calculate_cpm_lut(float delta_temp) {
+    if (delta_temp <= cpm_lut[0].delta_c) return cpm_lut[0].cpm;
+    if (delta_temp >= cpm_lut[LUT_SIZE - 1].delta_c) return cpm_lut[LUT_SIZE - 1].cpm;
 
     for (size_t i = 0; i < LUT_SIZE - 1; i++) {
-        if (temp >= cpm_lut[i].temp_c && temp <= cpm_lut[i + 1].temp_c) {
-            float ratio = (temp - cpm_lut[i].temp_c) / (cpm_lut[i + 1].temp_c - cpm_lut[i].temp_c);
+        if (delta_temp >= cpm_lut[i].delta_c && delta_temp <= cpm_lut[i + 1].delta_c) {
+            float ratio = (delta_temp - cpm_lut[i].delta_c) / (cpm_lut[i + 1].delta_c - cpm_lut[i].delta_c);
             return cpm_lut[i].cpm + ratio * (cpm_lut[i + 1].cpm - cpm_lut[i].cpm);
         }
     }
@@ -96,7 +100,7 @@ static uint32_t cpm_to_threshold(float cpm) {
     return (uint32_t)(prob * 65535.0f);
 }
 
-// High-resolution ISR state machine with paralyzable dead-time and LED counter (every 200 us)
+// High-resolution ISR with independent waveform driver and paralyzable dead-time (every 200 us)
 static void IRAM_ATTR geiger_tick_callback(void *arg) {
     // 0. Non-blocking LED pulse stretcher countdown
     if (led_ticks > 0) {
@@ -105,20 +109,18 @@ static void IRAM_ATTR geiger_tick_callback(void *arg) {
         }
     }
 
-    // 1. Complete the physical biphasic piezo waveform (400 us total @ 2.5 kHz)
-    if (pulse_state > 1) {
-        if (pulse_state == 3) {
-            gpio_set_level(PIN_PIEZO_A, 0);
-            gpio_set_level(PIN_PIEZO_B, 1);
-        } else { // pulse_state == 2
-            gpio_set_level(PIN_PIEZO_A, 0);
-            gpio_set_level(PIN_PIEZO_B, 0);
-        }
-        pulse_state--;
-        return;
+    // 1. Advance active biphasic piezo waveform (400 us total @ 2.5 kHz)
+    if (wave_step == 2) {
+        gpio_set_level(PIN_PIEZO_A, 0);
+        gpio_set_level(PIN_PIEZO_B, 1);
+        wave_step = 1;
+    } else if (wave_step == 1) {
+        gpio_set_level(PIN_PIEZO_A, 0);
+        gpio_set_level(PIN_PIEZO_B, 0);
+        wave_step = 0;
     }
 
-    // 2. Fast xorshift32 PRNG roll (16-bit dice)
+    // 2. Fast xorshift32 PRNG roll on every tick
     uint32_t x = prng_state;
     x ^= x << 13;
     x ^= x >> 17;
@@ -127,19 +129,21 @@ static void IRAM_ATTR geiger_tick_callback(void *arg) {
 
     bool hit = ((x & 0xFFFF) < current_threshold);
 
-    // 3. Paralyzable GM tube recovery blind time (200 us)
-    if (pulse_state == 1) {
-        if (!hit) {
-            pulse_state = 0; // Tube recovered
+    // 3. Paralyzable GM tube dead-time window (600 us, resets on any incoming hit)
+    if (blind_cnt > 0) {
+        if (hit) {
+            blind_cnt = BLIND_TICKS; // Re-ionization extends dead time silently
+        } else {
+            blind_cnt--;
         }
-        // If hit == true, tube re-ionizes silently and stays in dead time (state 1)
         return;
     }
 
-    // 4. Ready state (pulse_state == 0): trigger click on hit
+    // 4. Ready state: trigger acoustic click and start dead-time window on hit
     if (hit) {
         total_pulses++;
-        pulse_state = 3;
+        wave_step = 2;
+        blind_cnt = BLIND_TICKS;
 
         // First half-cycle of biphasic push-pull snap
         gpio_set_level(PIN_PIEZO_A, 1);
@@ -209,9 +213,11 @@ void app_main(void) {
     current_threshold = cpm_to_threshold(CPM_REF);
     ESP_ERROR_CHECK(esp_timer_start_periodic(tick_timer, TICK_PERIOD_US));
 
-    ESP_LOGI(TAG, "Termogeiger ready (200us ISR FSM + paralyzable dead-time)");
+    ESP_LOGI(TAG, "Termogeiger ready (200us ISR + paralyzable dead-time)");
 
-    float temp_obj = 0.0f;
+    float temp_obj = 20.0f;
+    float temp_amb = 20.0f;
+    float delta_t = 0.0f;
     float target_cpm = CPM_REF;
     int loop_ticks = 0;
 
@@ -221,8 +227,10 @@ void app_main(void) {
     uint32_t last_total_pulses = 0;
 
     while (1) {
-        if (mlx90614_read_temp(dev_handle, MLX90614_REG_TOBJ1, &temp_obj) == ESP_OK) {
-            target_cpm = calculate_cpm_lut(temp_obj);
+        if (mlx90614_read_temp(dev_handle, MLX90614_REG_TOBJ1, &temp_obj) == ESP_OK &&
+            mlx90614_read_temp(dev_handle, MLX90614_REG_TA, &temp_amb) == ESP_OK) {
+            delta_t = temp_obj - temp_amb;
+            target_cpm = calculate_cpm_lut(delta_t);
             current_threshold = cpm_to_threshold(target_cpm);
         }
 
@@ -247,8 +255,8 @@ void app_main(void) {
 
             float estimated_cpm = (window_pulses * 60.0f) / (float)valid_seconds;
 
-            ESP_LOGI(TAG, "Temp: %.2f C | Theoretical: %.1f CPM | Measured (%ds win): %.1f CPM (Win: %lu | Total: %lu)",
-                     temp_obj, target_cpm, valid_seconds, estimated_cpm, window_pulses, current_total);
+            ESP_LOGI(TAG, "Obj: %.2f C | Amb: %.2f C | dT: %+.2f C | Theo: %.1f CPM | Meas (%ds): %.1f CPM",
+                     temp_obj, temp_amb, delta_t, target_cpm, valid_seconds, estimated_cpm);
         }
 
         vTaskDelay(pdMS_TO_TICKS(100));
