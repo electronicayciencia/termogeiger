@@ -25,32 +25,32 @@ Designed for direct pin-header connection without external resistors or voltage 
 
 ## How It Works
 
-* **Differential Thermal Sampling:** Reads object (`0x07`) and ambient (`0x06`) temperatures every **100 ms** to compute ΔT = T_obj − T_amb. Ambient equilibrium stays anchored at **30 CPM**. A gentle negative slope down to `-6 °C` prevents false drops if your hand warms the sensor housing.
-* **Optical 1/r² Falloff:** Combines the MLX90614's 90° field of view with a sensitive low-ΔT curve. Warm sources trigger sparse clicks from a distance and ramp up smoothly as range closes.
-* **Poisson Event Engine:** A **200 µs** hardware ISR (`ESP_TIMER_ISR`, 300,000 rolls/min) draws a 16-bit number from a fast `xorshift32` PRNG. It fires a pulse whenever the roll falls below the active ΔT threshold (*aperture*).
-* **Paralyzable Dead Time (400 µs):** Each click starts a 2-tick (**400 µs**) blind window. Any new hit during this window—even mid-pulse—silently resets the timer. As a result, real count rates peak around ~65,000 CPM and choke toward zero under extreme heat.
-* **Biphasic Piezo Snap:** Drives `GPIO 5` and `GPIO 6` in anti-phase (`200 µs + 200 µs = 400 µs` at 2.5 kHz, **6.6 Vpp**, resting `LOW`). This produces a crisp mechanical click.
-* **LED Pulse Stretcher:** Stretches each trigger on `GPIO 8` to **20 ms** (100 ISR ticks). Individual flashes remain clearly visible to the human eye.
-
-
+* **Absolute Thermal Sampling:** Reads object temperature (`0x07`, `T_obj`) every **100 ms**. Ambient temperature (`0x06`) is read only for serial logs, keeping readings immune to sensor housing self-heating.
+* **Optical 1/r² Falloff:** Pairs the MLX90614's 90° field of view with a progressive temperature curve. Click rates ramp up naturally as the sensor approaches a warm source.
+* **Poisson Event Engine:** A **200 µs** hardware ISR (`ESP_TIMER_ISR`, 300,000 rolls/min) draws a 16-bit number from a `xorshift32` PRNG and fires a pulse when the roll falls below the active threshold (*aperture*).
+* **Paralyzable Dead Time (400 µs):** Each pulse starts a 2-tick (**400 µs**) blind window that resets on any incoming hit. Output peaks at **~44,444 CPM** (~741 clicks/sec at 100 °C) before choking toward zero at extreme temperatures.
+* **Biphasic Piezo Drive:** Toggles `GPIO 5` and `GPIO 6` in anti-phase (`200 µs + 200 µs = 400 µs` at 2.5 kHz, **6.6 Vpp**, resting `LOW`) for a crisp mechanical snap.
+* **LED Pulse Stretcher:** Holds `GPIO 8` active for **20 ms** (100 ISR ticks) per trigger so individual flashes remain visible.
 
 ## Calibration Table (LUT)
 
-Simulates differential heat (ΔT = T_obj − T_amb) as ionizing radiation using piecewise linear interpolation (anchored at **0 °C = 30 CPM**):
+Maps absolute object temperature (`T_obj`) to ionizing radiation count rates using piecewise linear interpolation (anchored at **20 °C = 30 CPM**). Real measured output reflects the 400 µs paralyzable dead-time curve:
 
-| Delta T (ΔT) | Target Rate | Simulated Hazard Level |
-| :--- | :--- | :--- |
-| **-20.0 °C** | 3 CPM | Freezing / ice (minimal background) |
-| **-6.0 °C** | 22 CPM | Mild negative delta (slight background drop) |
-| **0.0 °C** | 30 CPM | Ambient equilibrium (normal background) |
-| **+0.5 °C** | 120 CPM | Slight positive delta (early sparse clicks) |
-| **+2.0 °C** | 350 CPM | Low delta (light clicking) |
-| **+5.0 °C** | 900 CPM | Moderate delta (steady clicking) |
-| **+13.0 °C** | 2,500 CPM | Body-contact range (brisk clicking) |
-| **+25.0 °C** | 15,000 CPM | Elevated heat (intense crackle) |
-| **+45.0 °C** | 110,000 CPM | High heat (peak continuous screech |
-| **+70.0 °C** | 200,000 CPM | Severe heat (tube choking onset |
-| **+155.0 °C** | 300,000 CPM | Extreme heat (near-total GM tube paralysis) |
+| Object Temp (`T_obj`) | Target Rate | Real Output (w/ Dead Time) | Simulated Hazard Level |
+| :--- | :--- | :--- | :--- |
+| **-5.0 °C** | 8 CPM | ~8 CPM | Freezing / ice (minimal background) |
+| **12.0 °C** | 18 CPM | ~18 CPM | Cold room (low natural background) |
+| **20.0 °C** | 30 CPM | ~30 CPM | Normal room temp (reference baseline) |
+| **28.0 °C** | 65 CPM | ~65 CPM | Warm room (medium-high background) |
+| **36.0 °C** | 400 CPM | ~399 CPM (~6.6/s) | Body temp (uranium glassware / thoriated lens) |
+| **48.0 °C** | 1,200 CPM | ~1,190 CPM (~20/s) | Warm object (brisk clicking) |
+| **60.0 °C** | 3,000 CPM | ~2,940 CPM (~49/s) | Hot beverage (medium activity) |
+| **80.0 °C** | 15,000 CPM | ~13,538 CPM (~226/s) | Very hot (brisk high activity) |
+| **90.0 °C** | 45,000 CPM | ~32,513 CPM (~542/s) | Near boiling (intense crackle) |
+| **100.0 °C** | 100,000 CPM | ~44,450 CPM (~741/s) | Boiling point (**PEAK** acoustic rate) |
+| **180.0 °C** | 160,000 CPM | ~34,800 CPM (~580/s) | High heat (paralysis onset / dropping rate) |
+| **260.0 °C** | 240,000 CPM | ~9,600 CPM (~160/s) | Severe heat (heavy saturation / sputtering) |
+| **380.0 °C** | 295,000 CPM | ~80 CPM (~1.3/s) | MLX90614 max ceiling (complete GM tube paralysis) |
 
 ## Build & Flash
 
@@ -62,4 +62,4 @@ idf.py build flash monitor
 
 ### Serial Debug Output
 
-Every **1 second**, the firmware logs the object temperature (`Obj`), ambient temperature (`Amb`), temperature differential (`dT`), theoretical target CPM (`Theo`), and actual measured CPM (`Meas`) over a **10-second sliding window**.
+Every **1 second**, the firmware logs the object temperature (`Obj`), ambient temperature (`Amb`), theoretical target CPM (`Theo`), and actual measured CPM (`Meas`) over a **10-second sliding window**.

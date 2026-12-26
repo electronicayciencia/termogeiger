@@ -36,23 +36,26 @@
 static const char *TAG = "termogeiger";
 
 typedef struct {
-    float delta_c;
+    float temp_c;
     float cpm;
 } cal_point_t;
 
-// Differential calibration lookup table (Delta T = T_obj - T_amb)
+// Absolute temperature calibration lookup table (T_obj in °C)
+// Calibrated against empirical ESP32-C3 dead-time curve (peak @ 100 °C = ~44,450 real CPM)
 static const cal_point_t cpm_lut[] = {
-    { -20.0f,      3.0f },  // Freezing / ice -> minimal background (~3 CPM)
-    {  -6.0f,     22.0f },  // Mild negative delta -> slight background drop
-    {   0.0f,     30.0f },  // Ambient equilibrium -> normal background (30 CPM)
-    {   0.5f,    120.0f },  // Slight positive delta -> early sparse clicks (~2/s)
-    {   2.0f,    350.0f },  // Low delta -> light clicking (~6/s)
-    {   5.0f,    900.0f },  // Moderate delta -> steady clicking (~15/s)
-    {  13.0f,   2500.0f },  // Body-contact range -> brisk clicking (~42/s)
-    {  25.0f,  15000.0f },  // Elevated heat -> intense crackle (~250/s)
-    {  45.0f, 110000.0f },  // High heat -> peak continuous screech
-    {  70.0f, 200000.0f },  // Severe heat -> tube choking onset
-    { 155.0f, 300000.0f },  // Extreme heat -> near-total GM tube paralysis
+    {  -5.0f,      8.0f },  // Freezing / ice -> minimal background (~8 real CPM)
+    {  12.0f,     18.0f },  // Cold room -> low background (~18 real CPM)
+    {  20.0f,     30.0f },  // Normal room temp -> standard background (~30 real CPM)
+    {  28.0f,     65.0f },  // Warm room -> medium-high background (~65 real CPM)
+    {  36.0f,    400.0f },  // Body temperature -> low-medium activity (~399 real CPM, ~6.6/s)
+    {  48.0f,   1200.0f },  // Warm object -> brisk clicking (~1,190 real CPM, ~20/s)
+    {  60.0f,   3000.0f },  // Hot beverage (60 °C) -> medium activity (~2,940 real CPM, ~49/s)
+    {  80.0f,  15000.0f },  // Very hot -> brisk high activity (~13,538 real CPM, ~226/s)
+    {  90.0f,  45000.0f },  // Near boiling -> intense crackle (~32,513 real CPM, ~542/s)
+    { 100.0f, 100000.0f },  // Boiling point -> PEAK activity (~44,450 real CPM, ~741/s)
+    { 180.0f, 160000.0f },  // High heat -> paralysis onset (~34,800 real CPM, dropping rate)
+    { 260.0f, 240000.0f },  // Severe heat -> heavy saturation (~9,600 real CPM, sputtering)
+    { 380.0f, 295000.0f },  // MLX90614 max ceiling -> complete paralysis (~80 real CPM, ~1.3/s)
 };
 
 
@@ -78,13 +81,13 @@ static esp_err_t mlx90614_read_temp(i2c_master_dev_handle_t dev_handle, uint8_t 
     return ESP_OK;
 }
 
-static float calculate_cpm_lut(float delta_temp) {
-    if (delta_temp <= cpm_lut[0].delta_c) return cpm_lut[0].cpm;
-    if (delta_temp >= cpm_lut[LUT_SIZE - 1].delta_c) return cpm_lut[LUT_SIZE - 1].cpm;
+static float calculate_cpm_lut(float obj_temp) {
+    if (obj_temp <= cpm_lut[0].temp_c) return cpm_lut[0].cpm;
+    if (obj_temp >= cpm_lut[LUT_SIZE - 1].temp_c) return cpm_lut[LUT_SIZE - 1].cpm;
 
     for (size_t i = 0; i < LUT_SIZE - 1; i++) {
-        if (delta_temp >= cpm_lut[i].delta_c && delta_temp <= cpm_lut[i + 1].delta_c) {
-            float ratio = (delta_temp - cpm_lut[i].delta_c) / (cpm_lut[i + 1].delta_c - cpm_lut[i].delta_c);
+        if (obj_temp >= cpm_lut[i].temp_c && obj_temp <= cpm_lut[i + 1].temp_c) {
+            float ratio = (obj_temp - cpm_lut[i].temp_c) / (cpm_lut[i + 1].temp_c - cpm_lut[i].temp_c);
             return cpm_lut[i].cpm + ratio * (cpm_lut[i + 1].cpm - cpm_lut[i].cpm);
         }
     }
@@ -129,7 +132,7 @@ static void IRAM_ATTR geiger_tick_callback(void *arg) {
 
     bool hit = ((x & 0xFFFF) < current_threshold);
 
-    // 3. Paralyzable GM tube dead-time window (600 us, resets on any incoming hit)
+    // 3. Paralyzable GM tube dead-time window (resets on any incoming hit)
     if (blind_cnt > 0) {
         if (hit) {
             blind_cnt = BLIND_TICKS; // Re-ionization extends dead time silently
@@ -213,11 +216,10 @@ void app_main(void) {
     current_threshold = cpm_to_threshold(CPM_REF);
     ESP_ERROR_CHECK(esp_timer_start_periodic(tick_timer, TICK_PERIOD_US));
 
-    ESP_LOGI(TAG, "Termogeiger ready (200us ISR + paralyzable dead-time)");
+    ESP_LOGI(TAG, "Termogeiger ready (Absolute Temp Mode + paralyzable dead-time)");
 
     float temp_obj = 20.0f;
     float temp_amb = 20.0f;
-    float delta_t = 0.0f;
     float target_cpm = CPM_REF;
     int loop_ticks = 0;
 
@@ -227,12 +229,13 @@ void app_main(void) {
     uint32_t last_total_pulses = 0;
 
     while (1) {
-        if (mlx90614_read_temp(dev_handle, MLX90614_REG_TOBJ1, &temp_obj) == ESP_OK &&
-            mlx90614_read_temp(dev_handle, MLX90614_REG_TA, &temp_amb) == ESP_OK) {
-            delta_t = temp_obj - temp_amb;
-            target_cpm = calculate_cpm_lut(delta_t);
+        if (mlx90614_read_temp(dev_handle, MLX90614_REG_TOBJ1, &temp_obj) == ESP_OK) {
+            target_cpm = calculate_cpm_lut(temp_obj);
             current_threshold = cpm_to_threshold(target_cpm);
         }
+
+        // Read ambient temperature purely for diagnostic logging
+        mlx90614_read_temp(dev_handle, MLX90614_REG_TA, &temp_amb);
 
         // Every 10 ticks (1 second), update sliding window & log debug info
         if (++loop_ticks >= 10) {
@@ -255,8 +258,8 @@ void app_main(void) {
 
             float estimated_cpm = (window_pulses * 60.0f) / (float)valid_seconds;
 
-            ESP_LOGI(TAG, "Obj: %.2f C | Amb: %.2f C | dT: %+.2f C | Theo: %.1f CPM | Meas (%ds): %.1f CPM",
-                     temp_obj, temp_amb, delta_t, target_cpm, valid_seconds, estimated_cpm);
+            ESP_LOGI(TAG, "Obj: %.2f C | Amb: %.2f C | Theo: %.1f CPM | Meas (%ds): %.1f CPM",
+                     temp_obj, temp_amb, target_cpm, valid_seconds, estimated_cpm);
         }
 
         vTaskDelay(pdMS_TO_TICKS(100));

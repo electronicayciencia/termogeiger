@@ -29,14 +29,34 @@ para depuración, imprime cada 1s por USB el CPM teórico frente al CPM estimado
 
 el led debe permanecer encendido 20ms por flash mediante contador de 100 ticks dentro de la propia ISR (estirador de pulso no bloqueante) para que sea visible por el ojo humano
 
-incluye tabla de calibración (LUT) con interpolación lineal por tramos simulando que el calor es radiación (con margen amplio para contacto corporal hasta 44ºC, chirrido continuo en torno a 52ºC y parálisis progresiva hasta 72ºC):
-- 0ºC -> 2 CPM (frío / blindado)
-- 20ºC -> 30 CPM (fondo ambiente)
-- 30ºC -> 180 CPM (calidez leve)
-- 37ºC -> 800 CPM (temperatura corporal normal)
-- 44ºC -> 4500 CPM (contacto cercano con el cuerpo / crepiteo rápido)
-- 52ºC -> 75000 CPM (intensidad alta / pico de chirrido continuo ~42k CPM medidos)
-- 62ºC -> 165000 CPM (zona crítica / inicio de saturación y caída ~26k CPM medidos)
-- 72ºC -> 285000 CPM (intensidad extrema / parálisis del tubo GM ~6.5k CPM medidos)
-
 idioma del código, comentarios y logs: inglés
+
+Resultados calibración:
+I (1071)   cal: Target_CPM | Win(s)| Pulses | Meas_CPM | Meas_CPS
+I (61081)  cal:       10.0 |    60 |     13 |     13.0 |     0.22
+I (121091) cal:       30.0 |    60 |     35 |     35.0 |     0.58
+I (151101) cal:      100.0 |    30 |     58 |    116.0 |     1.93
+I (181111) cal:      500.0 |    30 |    248 |    496.0 |     8.27
+I (196121) cal:     2000.0 |    15 |    497 |   1988.0 |    33.13
+I (206131) cal:    10000.0 |    10 |   1532 |   9192.0 |   153.20
+I (216141) cal:    25000.0 |    10 |   3448 |  20688.0 |   344.80
+I (226151) cal:    50000.0 |    10 |   5844 |  35064.0 |   584.40
+I (236161) cal:    75000.0 |    10 |   7018 |  42108.0 |   701.80
+I (246171) cal:   100000.0 |    10 |   7414 |  44484.0 |   741.40
+I (256181) cal:   125000.0 |    10 |   7163 |  42978.0 |   716.30
+I (266191) cal:   150000.0 |    10 |   6239 |  37434.0 |   623.90
+I (276201) cal:   200000.0 |    10 |   3662 |  21972.0 |   366.20
+I (286211) cal:   250000.0 |    10 |   1115 |   6690.0 |   111.50
+I (296221) cal:   290000.0 |    10 |     54 |    324.0 |     5.40
+
+
+temperatura ambiente frío: baja radiación de fondo
+temperatura ambiente cálida: radiación de fondo media-alta
+temperatura corporal: cristal toriado de baja actividad o uranium glassware
+taza de te (60º) media actividad
+ebullición (100C) alta actividad
+180C comienza parálisis
+380 (máximo del sensor) parálisis completa.
+
+
+
